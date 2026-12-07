@@ -1,0 +1,6 @@
+# Ambientes virtuais
+.venv
+.env
+
+# Configurações de Editores
+.vscode
