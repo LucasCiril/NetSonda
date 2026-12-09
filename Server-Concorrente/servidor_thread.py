@@ -30,21 +30,6 @@ def quantidade_clientes():
     with lock:
         return len(Clientes)
 
-#======================
-# MENU PRINCIPAL
-#======================
-
-def menu():
-    return """
-========================================
-             MENU
-========================================
-1 - Classificacao da Formula 1
-
-4 - Sair
-Escolha uma opcao:
-"""
-
 #========================
 # ATENDER CLIENTE
 #========================
@@ -54,7 +39,7 @@ def atender_cliente(conn, endereco):
     adicionar_cliente(conn)
 
     try:
-        mensagem = 'Bem vindo ao Servidor!\n' + menu()
+        mensagem = 'Bem vindo ao Servidor!\n'
         conn.sendall(
             mensagem
             .encode()
