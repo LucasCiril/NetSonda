@@ -4,3 +4,6 @@
 
 # Configurações de Editores
 .vscode
+
+# Cache
+/app/__pycache__
