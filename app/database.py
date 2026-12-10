@@ -1,0 +1,1 @@
+# Será usado para as configurações do sqlite, criação da engine e das sessões
