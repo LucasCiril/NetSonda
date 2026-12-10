@@ -1,0 +1,16 @@
+{
+    "latency_ms": 88,
+    "target": "DNS example.com",
+    "status_code": null,
+    "device_id": "bitdoglab-01",
+    "type": "dns",
+    "resolved_ip": "104.20.23.154",
+    "error": null,
+    "ok": true,
+    "uptime_ms": 1353907,
+    "_server": {
+        "received_at": "2026-12-10T12:00:29.999-03:00",
+        "client_ip": "192.168.0.5",
+        "client_port": 56153
+    }
+}

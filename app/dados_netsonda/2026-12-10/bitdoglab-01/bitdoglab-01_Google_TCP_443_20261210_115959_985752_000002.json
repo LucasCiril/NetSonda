@@ -1,0 +1,16 @@
+{
+    "latency_ms": 102,
+    "target": "Google TCP 443",
+    "status_code": null,
+    "device_id": "bitdoglab-01",
+    "type": "tcp",
+    "resolved_ip": null,
+    "error": null,
+    "ok": true,
+    "uptime_ms": 1323944,
+    "_server": {
+        "received_at": "2026-12-10T11:59:59.985-03:00",
+        "client_ip": "192.168.0.5",
+        "client_port": 56153
+    }
+}

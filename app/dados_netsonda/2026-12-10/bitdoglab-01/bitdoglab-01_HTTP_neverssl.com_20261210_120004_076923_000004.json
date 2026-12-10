@@ -1,0 +1,16 @@
+{
+    "latency_ms": 4006,
+    "target": "HTTP neverssl.com",
+    "status_code": null,
+    "device_id": "bitdoglab-01",
+    "type": "http",
+    "resolved_ip": null,
+    "error": "Falha na conexao TCP: [Errno 115] EINPROGRESS",
+    "ok": false,
+    "uptime_ms": 1327964,
+    "_server": {
+        "received_at": "2026-12-10T12:00:04.076-03:00",
+        "client_ip": "192.168.0.5",
+        "client_port": 56153
+    }
+}
