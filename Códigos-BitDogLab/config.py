@@ -4,8 +4,8 @@
 # ============================================================
 
 # Wi-Fi da Raspberry Pi Pico W.
-WIFI_SSID = "TCM - Cirilo"
-WIFI_PASSWORD = "@Perffuturo1"
+WIFI_SSID = "SEU_WIFI_SSID"
+WIFI_PASSWORD = "SENHA_WIFI"
 
 # Servidor TCP que recebera os resultados.
 # Valores preenchidos com base na configuracao usada anteriormente.
