@@ -3,7 +3,9 @@
 # Placa: BitDogLab baseada em Raspberry Pi Pico W
 # Firmware: MicroPython para Raspberry Pi Pico W
 #
-# Envio para o servidor: uma mensagem JSON por linha (NDJSON).
+# Protocolo TCP: NDJSON (uma mensagem JSON por linha).
+# Ao conectar, a placa envia HELLO com device_id e token.
+# O servidor precisa responder AUTH com ok=true antes das medicoes.
 # A conexao TCP e mantida aberta; se cair, o cliente reconecta.
 # Resultados aguardando envio ficam em fila na memoria RAM.
 # ============================================================
@@ -16,6 +18,14 @@ import neopixel
 
 from machine import Pin, PWM
 import config
+
+try:
+    import config_secrets as secrets
+except ImportError:
+    raise RuntimeError(
+        "Crie config_secrets.py na BitDogLab com WIFI_SSID, "
+        "WIFI_PASSWORD, SERVER_HOST e DEVICE_TOKEN."
+    )
 
 
 # ----------------------------
@@ -42,7 +52,7 @@ mute_requested = False
 button_irq_available = False
 last_button_poll = 0
 
-# Cliente TCP do servidor.
+# Cliente TCP do servidor. So recebe um socket depois da autenticacao.
 server_socket = None
 pending_results = []
 server_retry_at = None
@@ -81,6 +91,18 @@ def validate_config():
 
     if config.TEST_INTERVAL_S < 1:
         raise ValueError("TEST_INTERVAL_S deve ser maior que zero")
+
+    # As credenciais ficam em config_secrets.py, que nao deve ser enviado ao Git.
+    if not getattr(secrets, "WIFI_SSID", ""):
+        raise ValueError("Configure WIFI_SSID em config_secrets.py")
+    if not hasattr(secrets, "WIFI_PASSWORD"):
+        raise ValueError("Configure WIFI_PASSWORD em config_secrets.py")
+    if not getattr(secrets, "SERVER_HOST", ""):
+        raise ValueError("Configure SERVER_HOST em config_secrets.py")
+    if not getattr(secrets, "DEVICE_TOKEN", ""):
+        raise ValueError("Configure DEVICE_TOKEN em config_secrets.py")
+    if not getattr(config, "DEVICE_ID", ""):
+        raise ValueError("Configure DEVICE_ID em config.py")
 
 
 # ----------------------------
@@ -156,13 +178,10 @@ def update_target_led(index, state):
 
 def update_general_led():
     if any(state is False for state in target_states):
-        # Pelo menos um alvo falhou.
         set_rgb(1, 0, 0)
     elif all(state is True for state in target_states):
-        # Todos os alvos foram testados e estao OK.
         set_rgb(0, 1, 0)
     else:
-        # Ainda existem alvos sem resultado.
         set_rgb(0, 0, 1)
 
 
@@ -177,11 +196,7 @@ def button_a_irq(_pin):
 def start_alarm():
     global alarm_active, alarm_on_phase, alarm_next_toggle
 
-    if buzzer is None:
-        return
-
-    # Se ja existe um alarme tocando, nao reinicia a sequencia.
-    if alarm_active:
+    if buzzer is None or alarm_active:
         return
 
     alarm_active = True
@@ -205,7 +220,6 @@ def stop_alarm():
 def service_alarm():
     global mute_requested, alarm_on_phase, alarm_next_toggle, last_button_poll
 
-    # Fallback de polling se a IRQ do botao nao estiver disponivel.
     now = time.ticks_ms()
     if not button_irq_available and button_a is not None:
         if button_a.value() == 0 and time.ticks_diff(now, last_button_poll) > 250:
@@ -240,18 +254,10 @@ def connect_wifi():
     if wlan.isconnected():
         return True
 
-    if not config.WIFI_SSID:
-        print("[WIFI] WIFI_SSID nao foi configurado em config.py")
-        return False
-
-    if config.WIFI_PASSWORD == "PREENCHA_A_SENHA":
-        print("[WIFI] Preencha WIFI_PASSWORD no arquivo config.py")
-        return False
-
-    print("[WIFI] Conectando a %s..." % config.WIFI_SSID)
+    print("[WIFI] Conectando a %s..." % secrets.WIFI_SSID)
     try:
         wlan.active(True)
-        wlan.connect(config.WIFI_SSID, config.WIFI_PASSWORD)
+        wlan.connect(secrets.WIFI_SSID, secrets.WIFI_PASSWORD)
     except Exception as exc:
         print("[WIFI] Falha ao iniciar conexao: %s" % str(exc))
         return False
@@ -343,6 +349,21 @@ def send_all(sock, payload):
         remaining = remaining[sent:]
 
 
+def recv_line(sock, max_bytes=1024):
+    """Recebe uma linha terminada em LF sem consumir bytes da linha seguinte."""
+    data = bytearray()
+
+    while len(data) <= max_bytes:
+        char = sock.recv(1)
+        if not char:
+            raise OSError("Servidor encerrou a conexao durante a autenticacao")
+        if char == b"\n":
+            return bytes(data).decode("utf-8").strip()
+        data.extend(char)
+
+    raise OSError("Resposta de autenticacao excedeu o tamanho permitido")
+
+
 def read_http_status_line(sock):
     data = b""
     while b"\r\n" not in data and len(data) < 256:
@@ -367,6 +388,7 @@ def test_target(target):
     started = time.ticks_ms()
     target_type = target.get("type")
     result = {
+        "kind": "measurement",
         "device_id": config.DEVICE_ID,
         "target": target.get("name", "sem_nome"),
         "type": target_type,
@@ -446,6 +468,7 @@ def close_server_socket():
 
 
 def connect_server(force=False):
+    """Abre TCP e autentica a placa antes de liberar o envio de medicoes."""
     global server_socket, server_retry_at
 
     if server_socket is not None:
@@ -459,31 +482,64 @@ def connect_server(force=False):
             time.ticks_diff(now, server_retry_at) < 0):
         return False
 
+    candidate = None
     try:
         print("[TCP] Conectando ao servidor %s:%s..." % (
-            config.SERVER_HOST, config.SERVER_PORT
+            secrets.SERVER_HOST, config.SERVER_PORT
         ))
-        server_socket = open_tcp_connection(
-            config.SERVER_HOST,
+
+        candidate = open_tcp_connection(
+            secrets.SERVER_HOST,
             int(config.SERVER_PORT),
             config.SOCKET_TIMEOUT_S,
         )
+
+        # Primeira mensagem da conexao: identificacao e token da placa.
+        hello = {
+            "kind": "hello",
+            "device_id": config.DEVICE_ID,
+            "token": secrets.DEVICE_TOKEN,
+        }
+        payload = (json.dumps(hello) + "\n").encode("utf-8")
+        send_all(candidate, payload)
+
+        # O servidor responde uma linha JSON. Medicoes so serao enviadas
+        # depois de recebermos explicitamente kind=auth e ok=true.
+        response_text = recv_line(candidate)
+        response = json.loads(response_text)
+
+        if (not isinstance(response, dict) or
+                response.get("kind") != "auth" or
+                response.get("ok") is not True):
+            reason = "resposta de autenticacao invalida"
+            if isinstance(response, dict):
+                reason = response.get("error", reason)
+            raise OSError("Autenticacao recusada: %s" % reason)
+
+        server_socket = candidate
+        candidate = None
         server_retry_at = None
-        print("[TCP] Conexao com o servidor estabelecida.")
+        print("[TCP] Placa autenticada pelo servidor.")
         return True
 
     except Exception as exc:
-        close_server_socket()
+        if candidate is not None:
+            try:
+                candidate.close()
+            except Exception:
+                pass
+
+        server_socket = None
         server_retry_at = time.ticks_add(
             time.ticks_ms(), config.SERVER_RETRY_INTERVAL_S * 1000
         )
-        print("[TCP] Servidor indisponivel: %s" % str(exc))
+        print("[TCP] Servidor indisponivel ou autenticacao falhou: %s" % str(exc))
         return False
 
 
 def flush_pending_results():
-    """Entrega a fila em ordem. Em falha, fecha e tenta reconectar."""
-    global server_socket, server_retry_at
+    """Entrega a fila em ordem. Em falha, reconecta e tenta novamente."""
+    global server_socket
 
     if not pending_results:
         return
@@ -496,7 +552,7 @@ def flush_pending_results():
         if server_socket is None and not connect_server():
             return
 
-        payload = (json.dumps(pending_results[0]) + "\n").encode()
+        payload = (json.dumps(pending_results[0]) + "\n").encode("utf-8")
         try:
             send_all(server_socket, payload)
             pending_results.pop(0)
@@ -506,20 +562,9 @@ def flush_pending_results():
             print("[TCP] Conexao caiu durante envio: %s" % str(exc))
             close_server_socket()
 
-            # Uma tentativa imediata de reconexao. Se falhar, a fila permanece.
+            # A proxima iteracao reconecta, autentica novamente e reenvia
+            # o primeiro item da fila, sem remove-lo antes da confirmacao local.
             if not connect_server(force=True):
-                return
-
-            try:
-                send_all(server_socket, payload)
-                pending_results.pop(0)
-                print("[TCP] Resultado reenviado apos reconexao.")
-            except Exception as retry_exc:
-                print("[TCP] Reenvio falhou: %s" % str(retry_exc))
-                close_server_socket()
-                server_retry_at = time.ticks_add(
-                    time.ticks_ms(), config.SERVER_RETRY_INTERVAL_S * 1000
-                )
                 return
 
 
@@ -574,6 +619,7 @@ def main():
     init_hardware()
 
     print("NetSonda iniciado.")
+    print("Identificacao: %s" % config.DEVICE_ID)
     print("Alvos configurados: %d" % len(config.TARGETS))
     print("Intervalo: %d segundos" % config.TEST_INTERVAL_S)
 
@@ -583,6 +629,7 @@ def main():
         cycle_started = time.ticks_ms()
 
         if not wlan.isconnected():
+            close_server_socket()
             connect_wifi()
 
         run_monitoring_cycle()

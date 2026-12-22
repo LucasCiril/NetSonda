@@ -1,19 +1,30 @@
+import hmac
 import json
+import os
 import re
 import socket
 import threading
 from datetime import datetime
 from pathlib import Path
 
+from dotenv import load_dotenv
+
 # ============================================================
 # NetSonda - servidor TCP para receber resultados da BitDogLab
 # Protocolo: NDJSON (um objeto JSON por linha, terminado em '\n')
-# Cada mensagem recebida e armazenada em um arquivo .json separado.
+# Primeira mensagem: hello com device_id e token.
+# Resposta do servidor: auth com ok=true/false.
+# Depois da autenticacao, recebe mensagens measurement.
+# Nesta versao, as medicoes continuam sendo armazenadas em JSON.
+# A migracao para SQLite pode ser feita em uma etapa posterior.
 # ============================================================
 
 # ----------------------
 # CONFIGURACAO
 # ----------------------
+ROOT_DIR = Path(__file__).resolve().parent.parent
+load_dotenv(ROOT_DIR / ".env")
+
 HOST = "0.0.0.0"
 PORTA = 5555
 
@@ -23,6 +34,9 @@ PASTA_DADOS = Path(__file__).resolve().parent / "dados_netsonda"
 TAMANHO_BUFFER = 4096
 TAMANHO_MAXIMO_MENSAGEM = 128 * 1024  # 128 KiB por mensagem JSON
 TIMEOUT_SOCKET_S = 1.0
+
+# Preenchido por carregar_tokens() antes de iniciar o socket servidor.
+TOKENS_DISPOSITIVOS = {}
 
 # ----------------------
 # CONTROLE GLOBAL
@@ -34,6 +48,37 @@ lock_threads = threading.Lock()
 Threads = set()
 encerrando = threading.Event()
 contador_arquivos = 0
+
+
+def carregar_tokens():
+    """Carrega o mapa device_id -> token a partir do arquivo .env."""
+    global TOKENS_DISPOSITIVOS
+
+    texto = os.environ.get("DEVICE_TOKENS_JSON", "").strip()
+    if not texto:
+        raise RuntimeError(
+            "DEVICE_TOKENS_JSON nao foi definido no .env. "
+            "Exemplo: {\"bitdoglab-01\":\"TOKEN_FORTE\"}"
+        )
+
+    try:
+        dados = json.loads(texto)
+    except json.JSONDecodeError as erro:
+        raise RuntimeError("DEVICE_TOKENS_JSON nao contem JSON valido: %s" % erro)
+
+    if not isinstance(dados, dict) or not dados:
+        raise RuntimeError("DEVICE_TOKENS_JSON deve ser um objeto JSON nao vazio")
+
+    tokens = {}
+    for device_id, token in dados.items():
+        if not isinstance(device_id, str) or not device_id.strip():
+            raise RuntimeError("Existe um device_id invalido em DEVICE_TOKENS_JSON")
+        if not isinstance(token, str) or not token.strip():
+            raise RuntimeError("Existe um token vazio para o dispositivo %s" % device_id)
+        tokens[device_id] = token
+
+    TOKENS_DISPOSITIVOS = tokens
+    print("[AUTH] Dispositivos autorizados:", ", ".join(sorted(tokens.keys())))
 
 
 def adicionar_cliente(conn):
@@ -60,21 +105,64 @@ def nome_seguro(valor, limite=48):
     return (texto or "sem_identificacao")[:limite]
 
 
-def validar_resultado(resultado):
-    """Valida a estrutura basica enviada pelo main.py da BitDogLab."""
+def enviar_json(conn, mensagem):
+    payload = (json.dumps(mensagem, ensure_ascii=False) + "\n").encode("utf-8")
+    conn.sendall(payload)
+
+
+def autenticar_primeira_mensagem(linha):
+    """Valida o hello inicial. Retorna device_id em caso de sucesso."""
+    try:
+        mensagem = json.loads(linha.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return None
+
+    if not isinstance(mensagem, dict):
+        return None
+    if mensagem.get("kind") != "hello":
+        return None
+
+    device_id = mensagem.get("device_id")
+    token_recebido = mensagem.get("token")
+
+    if not isinstance(device_id, str) or not isinstance(token_recebido, str):
+        return None
+
+    token_esperado = TOKENS_DISPOSITIVOS.get(device_id)
+    if token_esperado is None:
+        return None
+
+    # Compara sem revelar o token em logs ou mensagens de erro.
+    if not hmac.compare_digest(token_recebido, token_esperado):
+        return None
+
+    return device_id
+
+
+def validar_resultado(resultado, device_id_autenticado):
+    """Valida a medicao e impede que a placa altere o device_id autenticado."""
     if not isinstance(resultado, dict):
         raise ValueError("A mensagem JSON precisa ser um objeto.")
+
+    if resultado.get("kind") != "measurement":
+        raise ValueError("Tipo de mensagem invalido; esperado measurement.")
 
     campos_obrigatorios = ("device_id", "target", "type", "ok")
     ausentes = [campo for campo in campos_obrigatorios if campo not in resultado]
     if ausentes:
         raise ValueError("Campos obrigatorios ausentes: " + ", ".join(ausentes))
 
+    if resultado["device_id"] != device_id_autenticado:
+        raise ValueError("device_id da medicao difere do dispositivo autenticado.")
+
     if resultado["type"] not in ("tcp", "dns", "http"):
         raise ValueError("Tipo de teste desconhecido: %r" % resultado["type"])
 
     if not isinstance(resultado["ok"], bool):
         raise ValueError("O campo 'ok' precisa ser true ou false.")
+
+    if not isinstance(resultado["target"], str) or not resultado["target"].strip():
+        raise ValueError("O campo 'target' precisa ser um texto nao vazio.")
 
     return resultado
 
@@ -107,7 +195,6 @@ def salvar_resultado(resultado, endereco_cliente):
         caminho_final = pasta_destino / nome_arquivo
         caminho_temporario = caminho_final.with_suffix(".json.tmp")
 
-        # Preserva os campos enviados pela placa e acrescenta metadados do servidor.
         registro = dict(resultado)
         registro["_server"] = {
             "received_at": agora.isoformat(timespec="milliseconds"),
@@ -120,7 +207,6 @@ def salvar_resultado(resultado, endereco_cliente):
                 json.dump(registro, arquivo, ensure_ascii=False, indent=4)
                 arquivo.write("\n")
 
-            # A troca atomica evita deixar um JSON parcialmente escrito.
             caminho_temporario.replace(caminho_final)
         except Exception:
             try:
@@ -132,8 +218,8 @@ def salvar_resultado(resultado, endereco_cliente):
     return caminho_final
 
 
-def processar_linha(linha, endereco_cliente):
-    """Converte uma linha NDJSON e salva o resultado recebido."""
+def processar_linha(linha, endereco_cliente, device_id_autenticado):
+    """Converte uma linha NDJSON, valida a origem e salva o resultado."""
     linha = linha.strip()
     if not linha:
         return
@@ -144,7 +230,7 @@ def processar_linha(linha, endereco_cliente):
 
     try:
         resultado = json.loads(linha.decode("utf-8"))
-        validar_resultado(resultado)
+        validar_resultado(resultado, device_id_autenticado)
         caminho = salvar_resultado(resultado, endereco_cliente)
 
         situacao = "OK" if resultado["ok"] else "FALHA"
@@ -158,38 +244,66 @@ def processar_linha(linha, endereco_cliente):
         )
 
     except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as erro:
-        print("[ERRO] JSON invalido de %s: %s" % (endereco_cliente, erro))
+        print("[ERRO] Mensagem invalida de %s: %s" % (endereco_cliente, erro))
     except OSError as erro:
-        print("[ERRO] Nao foi possivel salvar o JSON recebido: %s" % erro)
+        print("[ERRO] Nao foi possivel salvar o resultado recebido: %s" % erro)
 
 
 def atender_cliente(conn, endereco):
-    """Mantem a conexao aberta e processa varias mensagens JSON por cliente."""
-    print("[TCP] Cliente conectado:", endereco)
+    """Atende um cliente, autentica sua primeira mensagem e recebe medicoes."""
+    print("[TCP] Cliente conectando:", endereco)
     adicionar_cliente(conn)
 
     buffer = b""
+    autenticado = False
+    device_id = None
     conn.settimeout(TIMEOUT_SOCKET_S)
+    prazo_autenticacao = datetime.now().timestamp() + 10
 
     try:
         while not encerrando.is_set():
             try:
                 bloco = conn.recv(TAMANHO_BUFFER)
             except socket.timeout:
+                if not autenticado and datetime.now().timestamp() > prazo_autenticacao:
+                    print("[AUTH] Tempo limite de autenticacao excedido:", endereco)
+                    break
                 continue
 
             if not bloco:
-                # Processa eventual ultima mensagem sem '\\n' antes do EOF.
                 if buffer.strip():
-                    processar_linha(buffer, endereco)
+                    print("[TCP] Linha incompleta descartada de:", endereco)
                 break
 
             buffer += bloco
 
-            # Uma conexao pode trazer varias mensagens no mesmo recv().
             while b"\n" in buffer:
                 linha, buffer = buffer.split(b"\n", 1)
-                processar_linha(linha, endereco)
+                if len(linha) > TAMANHO_MAXIMO_MENSAGEM:
+                    print("[ERRO] Mensagem excedeu o limite. Cliente:", endereco)
+                    return
+
+                if not autenticado:
+                    device_id = autenticar_primeira_mensagem(linha)
+                    if device_id is None:
+                        print("[AUTH] Autenticacao recusada para:", endereco)
+                        try:
+                            enviar_json(conn, {
+                                "kind": "auth",
+                                "ok": False,
+                                "error": "identificacao ou token invalidos",
+                            })
+                        except OSError:
+                            pass
+                        return
+
+                    enviar_json(conn, {"kind": "auth", "ok": True})
+                    autenticado = True
+                    print("[AUTH] Dispositivo autenticado: %s (%s)" % (
+                        device_id, endereco
+                    ))
+                else:
+                    processar_linha(linha, endereco, device_id)
 
             if len(buffer) > TAMANHO_MAXIMO_MENSAGEM:
                 print("[ERRO] Buffer excedeu o limite. Encerrando cliente:", endereco)
@@ -230,6 +344,7 @@ def encerrar_clientes():
 
 
 def iniciar_servidor():
+    carregar_tokens()
     PASTA_DADOS.mkdir(parents=True, exist_ok=True)
 
     servidor = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -244,7 +359,7 @@ def iniciar_servidor():
     print("Host:", HOST)
     print("Porta:", PORTA)
     print("Pasta de dados:", PASTA_DADOS)
-    print("Aguardando placas BitDogLab...\n")
+    print("Aguardando placas autenticadas...\n")
 
     try:
         while not encerrando.is_set():
@@ -277,7 +392,6 @@ def iniciar_servidor():
 
         encerrar_clientes()
 
-        # Aguarda brevemente as threads terminarem de limpar seus sockets.
         with lock_threads:
             threads_ativas = list(Threads)
         for thread in threads_ativas:

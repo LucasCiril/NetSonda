@@ -7,3 +7,6 @@
 
 # Cache
 /app/__pycache__
+
+# Secrets firmware
+/Códigos-BitDogLab/config_secrets.py.example
