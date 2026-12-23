@@ -392,6 +392,8 @@ def test_target(target):
         "device_id": config.DEVICE_ID,
         "target": target.get("name", "sem_nome"),
         "type": target_type,
+        "endpoint": target.get("url") or target.get("host"),
+        "port": target.get("port"),
         "ok": False,
         "latency_ms": None,
         "status_code": None,
