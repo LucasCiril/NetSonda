@@ -1,18 +1,39 @@
 # app/__init.py__
 
+
 from flask import Flask
 
-# Criação do framework flask
+from app.database import init_db
+
+
 def create_app():
-    app = Flask(__name__)
+    # ==========================================
+    # CRIAÇÃO DA APLICAÇÃO
+    # ==========================================
 
-    # Caminho das configurações da aplicação    
-    #app.config.from_object("config.Config")
+    app = Flask(__name__,)
 
-    # Permissão para que acentos possam ser lidos em respostas JSON
-    app.json.ensure_ascii = False
+    # ==========================================
+    # CONFIGURAÇÕES
+    # ==========================================
 
-    # Permissão negada para que os JSON venham em ordem alfabética (À sua escolha)
-    app.json.sort_keys = False
+    app.config.from_mapping(
+        SECRET_KEY="dev"
+    )
+
+    # ==========================================
+    # INICIALIZAÇÃO DO BANCO
+    # ==========================================
+
+    with app.app_context():
+        init_db()
+
+    # ==========================================
+    # REGISTRO DAS ROTAS
+    # ==========================================
+
+    from app.routes import main
+
+    app.register_blueprint(main)
 
     return app
