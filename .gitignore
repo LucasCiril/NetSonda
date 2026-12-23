@@ -1,12 +1,13 @@
 # Ambientes virtuais
 .venv
 .env
-
 # Configurações de Editores
 .vscode
 
 # Cache
 /app/__pycache__
+/app/dados_netsonda
+/app/models/__pycache__
 
 # Secrets firmware
 /Códigos-BitDogLab/config_secrets.py.example
